@@ -1,0 +1,47 @@
+name: Test Solo Operations Console V1
+on:
+  push:
+    branches:
+      - feat/solo-operations-clean-helper-v1
+    paths:
+      - "solo-backhaul/ops_inventory_v1.py"
+      - "solo-backhaul/manual_standby_v1.py"
+      - "solo-backhaul/dual_ops_v1.py"
+      - "solo-backhaul/install_solo_ops_v1.sh"
+      - "solo-backhaul/test_operator_v1.py"
+      - ".github/workflows/solo-operations-v1.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Python syntax and offline safety tests
+        run: |
+          python3 -m py_compile \
+            solo-backhaul/ops_inventory_v1.py \
+            solo-backhaul/manual_standby_v1.py \
+            solo-backhaul/dual_ops_v1.py
+          python3 -m unittest discover \
+            -s solo-backhaul -p 'test_operator_v1.py' -v
+      - name: Shell syntax and no dangerous server cleanup
+        run: |
+          bash -n solo-backhaul/install_solo_ops_v1.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          code=Path('solo-backhaul/ops_inventory_v1.py').read_text()
+          install=Path('solo-backhaul/install_solo_ops_v1.sh').read_text()
+          assert 'apt-get","clean' in code
+          for x in ('rm -rf','apt-get autoremove','systemctl stop',
+                    'systemctl restart','iptables -F','sysctl -w'):
+              assert x not in code,x
+          assert 'DRY_RUN=PASS_NO_CHANGES' in install
+          assert 'RESTORE_ORIGINAL_SUDO_DUAL_SYMLINK' in install
+          assert '/usr/local/bin/dual' in install
+          assert 'mv -Tf' in install
+          assert 'docker compose down' not in install
+          print('SAFE_OPERATOR_INSTALL_AND_CLEANUP=PASS')
+          PY
