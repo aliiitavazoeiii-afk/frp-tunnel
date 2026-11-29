@@ -9,6 +9,7 @@ on:
       - "solo-backhaul/dual_ops_v1.py"
       - "solo-backhaul/install_solo_ops_v1.sh"
       - "solo-backhaul/test_operator_v1.py"
+      - "solo-backhaul/foreign_spare_preflight_v1.py"
       - ".github/workflows/solo-operations-v1.yml"
   workflow_dispatch:
 permissions:
@@ -24,7 +25,8 @@ jobs:
           python3 -m py_compile \
             solo-backhaul/ops_inventory_v1.py \
             solo-backhaul/manual_standby_v1.py \
-            solo-backhaul/dual_ops_v1.py
+            solo-backhaul/dual_ops_v1.py \
+            solo-backhaul/foreign_spare_preflight_v1.py
           python3 -m unittest discover \
             -s solo-backhaul -p 'test_operator_v1.py' -v
       - name: Shell syntax and no dangerous server cleanup
