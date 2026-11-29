@@ -216,11 +216,17 @@ def switch(target):
         new_raw=json.dumps(new,ensure_ascii=False)
         candidate_test(cand,folder)
         if target=="standby": run("systemctl","enable",*units("bh2"))
+        need(read_db()==old and configs()[3]==current,"XUI changed before cutover")
         mutated=True
         run("systemctl","stop",XUI)
         update_db(old,new_raw)
         run("systemctl","start",XUI)
-        wait_route(target);probe(target);guard()
+        wait_route(target)
+        actual_raw,actual_template,actual_live,_=configs()
+        need(actual_raw==new_raw,"Unexpected persistent template")
+        for k in ("outbounds","routing","inbounds"):
+            need(actual_live.get(k)==cand.get(k),"Unexpected live Xray "+k)
+        probe(target);guard()
         need(pids()==before_pids,"Original BH1 process changed")
         print("SOLO_DIRECT_SWITCH_COMPLETE",target,"USER_END_TO_END_TEST_PENDING=TRUE",flush=True)
         print("Previous lane retained for rollback; no load balancer enabled")
@@ -229,10 +235,12 @@ def switch(target):
         try:
             if mutated:
                 run("systemctl","stop",XUI)
-                actual=read_db()
-                if actual==new_raw: update_db(new_raw,old)
-                else: need(actual==old,"Unexpected concurrent template; manual recovery required")
-                run("systemctl","start",XUI)
+                try:
+                    actual=read_db()
+                    if actual==new_raw: update_db(new_raw,old)
+                    else: need(actual==old,"Unexpected concurrent template; manual recovery required")
+                finally:
+                    run("systemctl","start",XUI)
                 wait_route(current)
             restore_lane(states)
             guard()
@@ -255,6 +263,9 @@ def replace_once(text,old,new):
 
 def prepare_files(folder,new_ip):
     path=ROOT/"bh2"
+    for n in FILES:
+        f=path/n
+        need(f.is_file() and not f.is_symlink() and f.stat().st_uid==0,"Unexpected candidate file")
     source={n:(path/n).read_text() for n in FILES}
     b=bundle_fields(source["foreign-bundle.env"])
     need(b["BH_FOREIGN_IP"]==meta("standby")["foreign_ip"] and b["BH_TLS_PORT"]=="18448" and b["BH_IRAN_IP"]=="94.184.4.38","Candidate bundle mismatch")
@@ -288,7 +299,6 @@ def stage_replace(ip):
     confirm("REPLACE "+target)
     folder=backup_dir("stage-replace")
     new=prepare_files(folder,target)
-    installer=run("curl","-q","-fsSL",INSTALLER_URL,timeout=60)
     # Preserve exact downloaded bytes for the pinned Git blob check.
     raw=subprocess.check_output(["curl","-q","-fsSL",INSTALLER_URL],timeout=60)
     digest=hashlib.sha1(("blob "+str(len(raw))+"\0").encode()+raw).hexdigest()
@@ -299,7 +309,7 @@ def stage_replace(ip):
     bundle_path=folder/"candidate-bundle.env";bundle_path.write_text(new["foreign-bundle.env"])
     ssh=["ssh","-o","StrictHostKeyChecking=yes","-o","ConnectTimeout=10","root@"+target]
     # No login to old servers; only the explicitly confirmed candidate.
-    subprocess.run(ssh+["test ! -e /root/dual-ha-backhaul-bundle.env && test ! -e /opt/dual-ha/bin/backhaul && test ! -e /etc/danted.conf && test \"$(uname -m)\" = x86_64"],check=True,timeout=60)
+    subprocess.run(ssh+["test ! -e /root/solo-candidate-install.sh && test ! -e /root/dual-ha-backhaul-bundle.env && test ! -e /opt/dual-ha/bin/backhaul && test ! -e /etc/danted.conf && test \"$(uname -m)\" = x86_64"],check=True,timeout=60)
     changed=False
     try:
         changed=True
@@ -331,12 +341,12 @@ def stage_replace(ip):
 def standby_off():
     before=local_preflight()
     need(configs()[3]=="primary","Standby carries production; refusing")
-    check_no_socks("standby");candidate_dependencies()
+    check_no_socks("standby");candidate_dependencies();probe("primary")
     confirm("STANDBY OFF")
     states=lane_states("bh2")
     try:
         run("systemctl","stop",*units("bh2"));run("systemctl","disable",*units("bh2"))
-        guard();need(pids()==before,"BH1 changed");print("STANDBY_DISABLED")
+        guard();need(pids()==before,"BH1 changed");probe("primary");print("STANDBY_DISABLED")
     except BaseException:
         restore_lane(states);raise
 
