@@ -6,6 +6,7 @@ changes 443, REALITY, XUI, Backhaul transport, or baseline performance tuning.
 """
 from __future__ import annotations
 import argparse
+import hashlib
 import ipaddress
 import os
 from pathlib import Path
@@ -19,6 +20,14 @@ LEGACY = Path("/opt/dual-ha/helper")
 OLD_AUTO = LEGACY / "dual_auto.py"
 OLD_ENGINE = LEGACY / "dual.py"
 OLD_SWAP = LEGACY / "dual_swap_v3.py"
+PINNED_GIT_BLOBS = {
+    "dual_auto.py": "a863a1e92590c94c4b458ad9882d164c964375be",
+    "dual_swap_v3.py": "6c22af1f2e3c08feba2a49668976975530f0ca69",
+}
+
+def git_blob_sha(path):
+    raw=path.read_bytes()
+    return hashlib.sha1(("blob "+str(len(raw))+"\0").encode()+raw).hexdigest()
 
 def require(ok,why):
     if not ok:
@@ -37,6 +46,9 @@ def replacement_preflight(ip):
     for p in (OLD_AUTO,OLD_ENGINE,OLD_SWAP):
         require(p.is_file() and not p.is_symlink(),
                 "Verified legacy V3 replacement code unavailable: "+p.name)
+    for p in (OLD_AUTO,OLD_SWAP):
+        require(git_blob_sha(p)==PINNED_GIT_BLOBS[p.name],
+                "Installed legacy replacement engine does not match reviewed source: "+p.name)
     auto=OLD_AUTO.read_text(encoding="utf-8")
     swap=OLD_SWAP.read_text(encoding="utf-8")
     require("def authorize_new(" in auto and
