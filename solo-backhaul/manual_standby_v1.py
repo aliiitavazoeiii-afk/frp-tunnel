@@ -121,6 +121,7 @@ def xray_routes_gateway():
     # switching HAProxy would affect live customers in that topology.
     candidates=(Path("/usr/local/x-ui/bin/config.json"),
                 Path("/usr/local/x-ui/bin/xray-config.json"))
+    socks_ports=[]
     seen=False
     for p in candidates:
         if not p.is_file():
@@ -135,9 +136,11 @@ def xray_routes_gateway():
             settings=outbound.get("settings",{})
             servers=settings.get("servers",[])
             for srv in servers:
+                socks_ports.append(srv.get("port"))
                 if srv.get("address") in ("127.0.0.1","localhost") and srv.get("port")==18080:
                     seen=True
-    required(seen,"SOLO_DIRECT_XRAY_PATH: HAProxy switch would NOT switch customers; refused")
+    required(seen and socks_ports==[18080],
+             "SOLO_DIRECT_OR_MULTIPLE_XRAY_PATHS: HAProxy switch might not switch users; refused")
 
 def test_endpoint(port,expected):
     found=[]
@@ -160,8 +163,9 @@ def preflight():
     doc=conf()
     required(state("x-ui.service")=="active","Xray unavailable")
     required(state(GATEWAY_SERVICE)=="active","Gateway unavailable")
-    required(state(AUTO_SERVICE)!="active",
-             "Health controller still active and may override manual choice; stop")
+    required(state(AUTO_SERVICE)!="active" and
+             state("dual-ha-v2-health.timer")!="active",
+             "Health controller/timer active and may override manual choice; stop")
     xray_routes_gateway()
     current=rows()
     for alias in ("primary","standby"):
