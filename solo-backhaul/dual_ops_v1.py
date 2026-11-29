@@ -56,6 +56,8 @@ def replacement_preflight(ip):
             "StrictHostKeyChecking=yes" in OLD_ENGINE.read_text(encoding="utf-8") and
             "def rotate(role, new_ip):" in swap,
             "Existing V3 helper differs from reviewed source; no replacement")
+    require(inventory.state("dual-ha-mieru.service")=="active",
+            "Legacy V3 foreign installer requires actual Mieru survivor, not replacement Backhaul2")
     require(inventory.state("dual-ha-v2-health.service")=="active"
             and inventory.state("dual-ha-v2-gateway.service")=="active",
             "Legacy V3 needs healthy two-carrier gateway; SOLO direct mode unsupported")
@@ -120,6 +122,7 @@ def menu():
     options=(
         "\n================== DUAL / SOLO OPS ==================",
         "[1] Status & public IPs (read only)",
+        "[7] HTTPS tunnel health probes (read only)",
         "[2] Optimizer (safe apt-cache cleanup + health)",
         "[3] Replace foreign Backhaul (V3-compatible topology ONLY)",
         "[4] Switch primary / standby (pre-provisioned gateway ONLY)",
@@ -150,8 +153,10 @@ def menu():
                 inventory.audit()
             elif choice=="6":
                 logs()
+            elif choice=="7":
+                inventory.health()
             else:
-                print("Choose 0-6")
+                print("Choose 0-7")
         except (inventory.Stop,OSError,ValueError,TypeError,
                 subprocess.TimeoutExpired) as exc:
             print("STOP",str(exc)[:280],file=sys.stderr)
@@ -159,7 +164,7 @@ def menu():
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     subs=parser.add_subparsers(dest="command")
-    for cmd in ("status","audit","optimizer","standby-check","logs"):
+    for cmd in ("status","health","audit","optimizer","standby-check","logs"):
         subs.add_parser(cmd)
     rotation=subs.add_parser("replace")
     rotation.add_argument("ip",nargs="?")
@@ -169,6 +174,8 @@ def main():
     require(os.geteuid()==0,"Run sudo dual on the Iran host")
     if args.command=="status":
         inventory.overview()
+    elif args.command=="health":
+        inventory.health()
     elif args.command=="audit":
         inventory.audit()
     elif args.command=="optimizer":
