@@ -162,6 +162,40 @@ def audit():
     print("CLEANUP_CONCLUSION=NO_FILE_DELETED; no inactive unit deemed safe without live dependency graph")
     print("KEEP_ALL=/etc/dual-ha,/opt/dual-ha,x-ui,iptables/ufw configs,SSH keys,SSL,systemd units,backup snapshots")
 
+def health():
+    overview()
+    print("=== HTTPS / SOCKS HEALTH (READ ONLY) ===")
+    candidates=(18080,21001,21101,21002,21102)
+    active=0
+    for port in candidates:
+        try:
+            response=call("curl","-q","-4","--noproxy","",
+                "--socks5-hostname","127.0.0.1:"+str(port),
+                "--connect-timeout","4","--max-time","9",
+                "-fsS","https://www.cloudflare.com/cdn-cgi/trace",timeout=12)
+        except Stop:
+            print("SOCKS",port,"CURL_UNAVAILABLE")
+            continue
+        if response.returncode:
+            print("SOCKS",port,"NOT_VERIFIED")
+            continue
+        found=next((x[3:] for x in response.stdout.splitlines()
+                    if x.startswith("ip=")),None)
+        if found:
+            try:
+                ip=ipaddress.ip_address(found)
+                if ip.version==4 and ip.is_global:
+                    print("SOCKS",port,"HTTPS_PASS_EGRESS",found)
+                    active+=1
+                else:
+                    print("SOCKS",port,"INVALID_PUBLIC_EGRESS")
+            except ValueError:
+                print("SOCKS",port,"INVALID_PUBLIC_EGRESS")
+        else:
+            print("SOCKS",port,"NO_IP_TRACE")
+    print("VERIFIED_SOCKS_PATHS",active)
+    print("NOTE=HTTPS validation alone cannot prove filtering resistance or video quality")
+
 def optimizer():
     identity()
     prior=active_snapshot()
@@ -183,10 +217,12 @@ def optimizer():
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=("status","audit","optimize"))
+    parser.add_argument("command",choices=("status","health","audit","optimize"))
     args=parser.parse_args()
     if args.command=="status":
         overview()
+    elif args.command=="health":
+        health()
     elif args.command=="audit":
         audit()
     elif args.command=="optimize":
