@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import shutil
 import subprocess
 import tempfile
 import time
@@ -66,6 +67,8 @@ def fingerprint():
         out[u+":exe"]=digest(Path(f"/proc/{pid}/exe").read_bytes())
         out[u+":cmdline"]=digest(Path(f"/proc/{pid}/cmdline").read_bytes())
     out[IPGUARD+":definition"]=digest(cmd("systemctl","cat",IPGUARD))
+    listen=text("ss","-Hlnpt","( sport = :21001 )")
+    need("127.0.0.1:21001" in listen and "pid="+str(protected_pids()[BH1[0]])+"," in listen,"Primary SOCKS listener ownership mismatch")
     return out
 def guard(record=False):
     found=fingerprint()
@@ -160,6 +163,11 @@ def snapshot(raw,live,states):
     (folder/"old-template.json").write_text(raw)
     (folder/"old-live.json").write_text(json.dumps(live))
     (folder/"states.json").write_text(json.dumps(states,indent=2))
+    protected=folder/"protected";protected.mkdir(mode=0o700)
+    for p in FILES:shutil.copy2(p,protected/p.name)
+    for u in (*BH1,*BH2,GW,IPGUARD):
+        (protected/(u+".definition")).write_bytes(cmd("systemctl","cat",u))
+    shutil.copy2(BASE,protected/BASE.name)
     with closing(sqlite3.connect("file:"+DB+"?mode=ro",uri=True)) as src:
         with closing(sqlite3.connect(folder/"x-ui.db")) as dst:
             src.backup(dst);need(dst.execute("PRAGMA integrity_check").fetchone()[0]=="ok","DB backup failed")
