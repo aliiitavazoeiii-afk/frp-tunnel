@@ -77,6 +77,25 @@ def parse_bundle(raw):
 
 def current_ip():return parse_bundle(BUNDLE.read_text())["BH_FOREIGN_IP"]
 
+def transport_fingerprint(migration):
+    # The original guard also requires a reverse-registered SOCKS listener.
+    # Verify the same exact protected bytes/processes without depending on old egress.
+    migration.identity()
+    need(all(migration.active(u) for u in migration.IPGUARDS),"Primary source guard inactive")
+    out={str(p):migration.digest(p.read_bytes()) for p in migration.FILES}
+    for u,pid in migration.protected_pids().items():
+        out[u+":definition"]=migration.digest(migration.cmd("systemctl","cat",u))
+        out[u+":exe"]=migration.digest(Path(f"/proc/{pid}/exe").read_bytes())
+        out[u+":cmdline"]=migration.digest(Path(f"/proc/{pid}/cmdline").read_bytes())
+    for u in migration.IPGUARDS:out[u+":definition"]=migration.digest(migration.cmd("systemctl","cat",u))
+    return out
+
+def verify_baseline(migration):
+    need(BASE.is_file() and not BASE.is_symlink(),"Missing transport baseline")
+    found=transport_fingerprint(migration)
+    need(found==json.loads(BASE.read_text()),"Protected transport fingerprint mismatch")
+    return found
+
 def once(s,old,new):
     need(bool(old) and s.count(old)==1,"Exact template anchor missing or ambiguous")
     return s.replace(old,new,1)
@@ -99,6 +118,7 @@ def new_configs(bundle,server,router,tls,new_ip):
     stage_bundle=once(prod_bundle,"BH_TLS_PORT='18443'","BH_TLS_PORT='18444'")
     stage_server=once(once(server,"127.0.0.1:19081","127.0.0.1:19083"),"127.0.0.1:21001=127.0.0.1:11080","127.0.0.1:21101=127.0.0.1:11080")
     stage_router=once(once(router,"127.0.0.1:19080","127.0.0.1:19082"),"127.0.0.1:19081","127.0.0.1:19083")
+    need(not re.search(r"(?m)^\s*pid\s*=",tls),"Unexpected shared stunnel PID file")
     stage_tls=once(once(tls,"0.0.0.0:18443","0.0.0.0:18444"),"127.0.0.1:19080","127.0.0.1:19082")
     return {"bundle":prod_bundle,"server":server,"router":router,"stage_bundle":stage_bundle,"stage_server":stage_server,"stage_router":stage_router,"stage_tls":stage_tls}
 
@@ -143,7 +163,7 @@ def verify_guard(ip):
     direct=direct_rules(ip)
     need(all(ins.count(r)==1 for r in direct),"Expected fixed source rules missing or duplicated")
     need(ins.count(["-A","INPUT","-d",IRAN+"/32","-p","tcp","-m","tcp","--dport","18443","-j",GUARD_CHAIN])==1,"Unexpected persistent guard jump")
-    expected=[["-A",GUARD_CHAIN,"-s",ip+"/32","-j","ACCEPT"],["-A",GUARD_CHAIN,"-p","tcp","-m","tcp","-j","REJECT","--reject-with","tcp-reset"]]
+    expected=[["-A",GUARD_CHAIN,"-s",ip+"/32","-j","ACCEPT"],["-A",GUARD_CHAIN,"-p","tcp","-j","REJECT","--reject-with","tcp-reset"]]
     need(rules(GUARD_CHAIN)==expected,"Persistent source guard differs")
     relevant=[r for r in ins if "--dport" in r and r[r.index("--dport")+1]=="18443"]
     allowed=direct+[["-A","INPUT","-d",IRAN+"/32","-p","tcp","-m","tcp","--dport","18443","-j",GUARD_CHAIN],
@@ -359,7 +379,7 @@ def rotate(target,password,fingerprint,migration):
     target=str(ipaddress.IPv4Address(target));need(ipaddress.ip_address(target).is_global and target not in FORBIDDEN,"New foreign IP not allowed")
     old=current_ip();need(target!=old,"Already current foreign")
     need(not JOURNAL.exists(),"Previous rotation requires review")
-    migration.guard()
+    before=verify_baseline(migration)
     _,_,_,port=migration.configs();need(port==21001,"Unexpected production Xray route")
     for u in ("dual-ha-v2-gateway.service","dual-ha-v2-health.service","dual-ha-mieru.service"):
         need(not migration.active(u),"Legacy service active")
@@ -374,7 +394,6 @@ def rotate(target,password,fingerprint,migration):
     original={p:p.read_bytes() for p in (BUNDLE,TOML,ROUTER,STATIC,BASE)}
     cfg=new_configs(BUNDLE.read_text(),TOML.read_text(),ROUTER.read_text(),TLS.read_text(),target)
     next_guard=fixed_guard(STATIC.read_text(),old,target)
-    before=migration.fingerprint()
     before_pids=migration.protected_pids()
     # Do not require old data-plane or SSH to be healthy to replace it.
     STATE.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -384,7 +403,7 @@ def rotate(target,password,fingerprint,migration):
     work=Path(tempfile.mkdtemp(prefix="maya4-rotation-",dir=STATE.parent))
     # Password and candidate credentials are never written to persistent request files.
     runtime=Path(tempfile.mkdtemp(prefix="maya4-rotation-",dir="/run"))
-    procs=[];ssh=None;cut=False;committed=False;preserve=False
+    procs=[];ssh=None;cut=False;committed=False;preserve=False;install_started=False;prior_moved=False;state_installed=False
     try:
         for p,data in original.items():atomic(work/(p.name+".prior"),data)
         journal("preparing",work)
@@ -401,10 +420,11 @@ def rotate(target,password,fingerprint,migration):
         procs=start_stage(cfg,work)
         out("REPLACE_STEP INSTALLING_PINNED_POOLGUARD")
         journal("staging",work)
+        install_started=True
         cmd(*ssh,"bash /root/solo-candidate-install.sh "+REF+" /root/dual-ha-backhaul-bundle.env",timeout=1800)
         need(probe(STAGE_SOCKS,target),"New route did not pass HTTPS egress check")
         out("REPLACE_STEP CANDIDATE_HTTPS_VERIFIED")
-        need(migration.fingerprint()==before and migration.protected_pids()==before_pids,"Original tunnel changed during preparation")
+        need(transport_fingerprint(migration)==before and migration.protected_pids()==before_pids,"Original tunnel changed during preparation")
         # Save exact candidate source identity before restarting production.
         managed=work/"new-managed";managed.mkdir(mode=0o700)
         for p in (known,key,Path(str(key)+".pub")):shutil.copy2(p,managed/p.name)
@@ -430,8 +450,9 @@ def rotate(target,password,fingerprint,migration):
         mark_owned(ssh,target,key)
         journal("verified",work)
         prior=work/"old-managed"
-        if STATE.exists():STATE.rename(prior)
-        managed.rename(STATE)
+        if STATE.exists():
+            STATE.rename(prior);prior_moved=True
+        managed.rename(STATE);state_installed=True
         committed=True
         out("REPLACE_STEP PRODUCTION_VERIFIED")
         # Never roll back working production because retirement is unavailable.
@@ -442,13 +463,17 @@ def rotate(target,password,fingerprint,migration):
         shutil.rmtree(work);JOURNAL.unlink()
         out("REPLACE_COMPLETE "+target)
         out("NO_SPEED_GATE=TRUE")
-    except BaseException:
+    except BaseException as error:
+        if isinstance(error,RuntimeError):out("REPLACE_ERROR "+str(error)[:200])
+        else:out("REPLACE_ERROR "+type(error).__name__)
         if committed:
             preserve=True
             out("ROTATION_REQUIRES_MANUAL_REVIEW")
             raise
         if cut:
             try:
+                if state_installed and STATE.exists():STATE.rename(work/"failed-new-managed")
+                if prior_moved:(work/"old-managed").rename(STATE)
                 # Restore old local config only; never require old foreign SSH.
                 if chain(CUT_CHAIN):remove_guard(CUT_CHAIN,18443)
                 add_guard(CUT_CHAIN,18443,old)
@@ -458,14 +483,21 @@ def rotate(target,password,fingerprint,migration):
                 cmd("systemctl","restart",BH[0],BH[1],timeout=45)
                 remove_guard(CUT_CHAIN,18443)
                 # Stage guard still exists until final cleanup; verify afterward.
-                migration.guard()
+                verify_baseline(migration)
                 out("ROLLBACK_CONFIG_RESTORED")
                 if not probe(21001,old,attempts=3):out("OLD_ROUTE_NOT_VERIFIED")
             except BaseException:
                 preserve=True;out("ROLLBACK_REQUIRES_MANUAL_REVIEW")
-        if ssh is not None:
-            # Candidate may have been partly installed. Never wipe an unverified VPS.
+        if ssh is not None and install_started:
+            # Do not stop pre-existing services if freshness was rejected.
             with contextlib.suppress(Exception):cmd(*ssh,"systemctl stop dual-ha-backhaul-client.service",timeout=15,check=False)
+        if ssh is not None:
+            # Revoke only the candidate enrollment key; never modify other keys.
+            with contextlib.suppress(Exception):
+                pub=" ".join(Path(str(runtime/"id_ed25519")+".pub").read_text().split()[:2])
+                line='from="'+IRAN+'",restrict '+pub+" maya4-managed"
+                cleanup='import sys,fcntl;from pathlib import Path;p=Path("/root/.ssh/authorized_keys");f=p.open("r+");fcntl.flock(f,fcntl.LOCK_EX);s=f.read().splitlines();line=sys.stdin.read();f.seek(0);f.write("".join(x+"\\n" for x in s if x!=line));f.truncate();f.close()'
+                remote(ssh,cleanup,line.encode(),timeout=20)
         raise
     finally:
         try:
@@ -476,3 +508,36 @@ def rotate(target,password,fingerprint,migration):
         shutil.rmtree(runtime,ignore_errors=True)
         if not committed and not preserve:
             shutil.rmtree(work,ignore_errors=True);JOURNAL.unlink(missing_ok=True)
+
+def validate_local(migration):
+    old=current_ip()
+    verify_baseline(migration)
+    need(migration.configs()[3]==21001,"Unexpected production route")
+    verify_guard(old)
+    need(not chain(CUT_CHAIN),"Previous cutover guard remains")
+    need(not JOURNAL.exists(),"Previous rotation requires review")
+    # Prove exact clone anchors before enabling the UI; do not persist generated secrets.
+    other="152.237.230.77" if old!="152.237.230.77" else "88.216.190.31"
+    new_configs(BUNDLE.read_text(),TOML.read_text(),ROUTER.read_text(),TLS.read_text(),other)
+    fixed_guard(STATIC.read_text(),old,other)
+    for port in (18444,19082,19083,21101):
+        need(not text("ss","-Hln","( sport = :"+str(port)+" )"),"Candidate port already occupied")
+    out("MAYA4_LOCAL_ROTATION_PREFLIGHT=PASS")
+
+def self_test():
+    b=("\n".join(("BH_DOMAIN='"+DOMAIN+"'","BH_IRAN_IP='"+IRAN+"'","BH_FOREIGN_IP='185.190.52.166'",
+         "BH_TOKEN='old-token'","BH_CONTROL_PATH='/old-control'","BH_TUNNEL_PATH='/old-tunnel'","BH_TLS_PORT='18443'"))+"\n")
+    server='[server]\ntransport="wsmux"\nbind_addr="127.0.0.1:19081"\nports=["127.0.0.1:21001=127.0.0.1:11080"]\ntoken="old-token"\nws_control_path="/old-control"\nws_tunnel_path="/old-tunnel"\nheartbeat=40\n'
+    router="bind 127.0.0.1:19080\nacl /old-control\nacl /old-tunnel\nserver local 127.0.0.1:19081\n"
+    tls="accept = 0.0.0.0:18443\nconnect = 127.0.0.1:19080\n"
+    c=new_configs(b,server,router,tls,"152.237.230.77")
+    assert parse_bundle(c["bundle"])["BH_FOREIGN_IP"]=="152.237.230.77"
+    assert tomllib.loads(c["server"])["server"]["heartbeat"]==40
+    assert "21101=127.0.0.1:11080" in c["stage_server"] and "18444" in c["stage_tls"]
+    assert "old-token" not in c["server"] and "/old-control" not in c["router"]
+    assert fixed_guard('IP="185.190.52.166"\n',"185.190.52.166","152.237.230.77")=='IP="152.237.230.77"\n'
+    assert direct_rules("185.190.52.166")[0][2:5]==["!","-s","185.190.52.166/32"]
+    try:new_configs(b,server,router,tls,"185.190.52.166")
+    except RuntimeError:pass
+    else:raise AssertionError("Current foreign accepted")
+    out("ROTATION_SELF_TEST=PASS")
