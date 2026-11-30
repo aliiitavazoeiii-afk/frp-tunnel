@@ -196,11 +196,20 @@ def fingerprint_key(line):
     return "SHA256:"+base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
 
 def pin_host(target,fingerprint,work):
-    need(re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}",fingerprint or "") is not None,"Verified ED25519 fingerprint required")
-    scan=text("ssh-keyscan","-T","8","-t","ed25519",target,timeout=12)
-    matches=[line for line in scan.splitlines() if line.split()[:1]==[target] and fingerprint_key(line)==fingerprint]
-    need(len(set(matches))==1,"New SSH host key does not match verified fingerprint")
-    known=work/"known_hosts";known.write_text(matches[0]+"\n")
+    # First-use trust for explicitly selected new VPS; pin for all later SSH.
+    # An independently verified fingerprint remains optional for older clients.
+    def scan_once():
+        scan=text("ssh-keyscan","-T","8","-t","ed25519",target,timeout=12)
+        lines={line for line in scan.splitlines() if line.split()[:1]==[target] and fingerprint_key(line)}
+        need(len(lines)==1,"New SSH host key unavailable or inconsistent")
+        return lines.pop()
+    line=scan_once()
+    if fingerprint:
+        need(re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}",fingerprint) and fingerprint_key(line)==fingerprint,"New SSH host key does not match verified fingerprint")
+    else:
+        need(scan_once()==line,"New SSH host key changed during enrollment")
+    known=work/"known_hosts";known.write_text(line+"\n")
+    out("REPLACE_STEP SSH_HOST_KEY_PINNED")
     return known
 
 def ssh_options(known):
@@ -231,15 +240,32 @@ with os.fdopen(fd,"r+") as x:
  x.seek(0,2);x.write(("" if not s or s.endswith("\n") else "\n")+line+"\n")
  x.flush();os.fsync(x.fileno())
 '''
-    # Askpass reads from private RAM-backed /run. The password is never an argument or environment value.
-    passfile=work/"password";passfile.write_text(password);passfile.chmod(0o600)
-    ask=work/"askpass";ask.write_text('#!/bin/sh\nexec /bin/cat "$MAYA4_ASKPASS_FILE"\n');ask.chmod(0o700)
-    env=dict(os.environ,SSH_ASKPASS=str(ask),SSH_ASKPASS_REQUIRE="force",DISPLAY=":0",MAYA4_ASKPASS_FILE=str(passfile))
+    # /run can be noexec. Only the password is placed there; the executable
+    # contains no secret and lives in the root-owned operator directory.
+    passfile=work/"password"
+    ask=None
     try:
+        askdir=Path(__file__).resolve().parent
+        need(askdir.stat().st_uid==0 and askdir.stat().st_mode&0o022==0,"Unsafe AskPass directory")
+        fd,name=tempfile.mkstemp(prefix=".maya4-askpass-",dir=askdir)
+        ask=Path(name)
+        with os.fdopen(fd,"w") as f:f.write('#!/bin/sh\nexec /bin/cat "$MAYA4_ASKPASS_FILE"\n')
+        ask.chmod(0o700)
+        env=dict(os.environ,SSH_ASKPASS=str(ask),SSH_ASKPASS_REQUIRE="force",DISPLAY=":0",MAYA4_ASKPASS_FILE=str(passfile))
+        passfile.write_text(password);passfile.chmod(0o600)
+        # Test executable permissions with an empty file, never print the password.
+        try:
+            cmd(str(ask),timeout=5,env=dict(env,MAYA4_ASKPASS_FILE="/dev/null"))
+        except (OSError,RuntimeError,subprocess.SubprocessError):
+            raise RuntimeError("AskPass executable unavailable")
         p=cmd("ssh",*ssh_options(known),"-o","BatchMode=no","-o","PubkeyAuthentication=no","-o","PreferredAuthentications=password","-o","NumberOfPasswordPrompts=1","root@"+target,"python3 -c "+shlex.quote(script),data=json.dumps({"line":line}).encode(),timeout=30,env=env,check=False)
-        need(p.returncode==0,"Root SSH password enrollment failed")
+        if p.returncode:
+            err=p.stderr.decode(errors="replace").lower()
+            reason=("password rejected or disabled" if "permission denied" in err else "host key verification failed" if "host key verification failed" in err else "connection unavailable" if any(x in err for x in ("timed out","connection refused","no route to host")) else "remote key enrollment failed")
+            raise RuntimeError("Root SSH enrollment: "+reason)
     finally:
-        passfile.unlink(missing_ok=True);ask.unlink(missing_ok=True)
+        passfile.unlink(missing_ok=True)
+        if ask is not None:ask.unlink(missing_ok=True)
     ssh=ssh_key(target,known,key)
     need(text(*ssh,"id -u",timeout=20)=="0","Dedicated SSH key login failed")
     return ssh
