@@ -17,7 +17,7 @@ GUARD=Path("/root/maya4-solo-v1/maya4_solo_migration_v1.py")
 PORTS={"primary":21001}
 IRAN="5.10.249.206"
 ENGINE=Path("/opt/solo-backhaul/operator-v2/maya4_rotation_v2.py")
-ENGINE_BLOB="c4e04422872775611bfd95b0a17d296649a7dd01"
+ENGINE_BLOB="3094ac2a5e9b2c3daee835183f3b671f40fb31fd"
 UNITS=("x-ui.service","dual-ha-backhaul.service","dual-ha-backhaul-router.service","dual-ha-backhaul-tls.service","bh4-backhaul-guard.service","dual-ha-v3-guard.service")
 LOCK="/run/solo-direct-operator-v2.lock"
 
@@ -160,11 +160,11 @@ def main():
         elif a.command=="replace":
             if a.request_stdin:
                 request=json.loads(sys.stdin.buffer.readline(4097))
-                need(set(request)=={"target","password","fingerprint"},"Invalid replacement input")
-                target,password,fingerprint=request["target"],request["password"],request["fingerprint"]
+                need(set(request) in ({"target","password"},{"target","password","fingerprint"}),"Invalid replacement input")
+                target,password,fingerprint=request["target"],request["password"],request.get("fingerprint")
             else:
                 target=a.target or input("New foreign IPv4: ").strip()
-                fingerprint=input("Verified ED25519 SHA256 host fingerprint: ").strip()
+                fingerprint=None
                 password=getpass.getpass("New root password: ")
                 need(input("Replace current foreign permanently? Type YES: ").strip()=="YES","Cancelled")
             engine().rotate(target,password,fingerprint,migration())
