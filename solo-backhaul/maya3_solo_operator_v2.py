@@ -258,6 +258,7 @@ def switch(target):
 def bundle_fields(data):
     fields={}
     for line in data.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):continue
         m=re.fullmatch(r"([A-Z_]+)='([^']*)'",line)
         need(m is not None,"Unexpected private bundle format")
         need(m[1] not in fields,"Duplicate bundle field")
@@ -298,12 +299,14 @@ def stage_replace(ip):
     need(configs()[3]=="primary","Replacement slot occupied: BH2 is active. Frozen BH1 cannot be replaced.")
     target=str(ipaddress.IPv4Address(ip))
     need(ipaddress.ip_address(target).is_global,"New VPS needs public IPv4")
-    forbidden={meta("primary")["foreign_ip"],meta("standby")["foreign_ip"],"185.215.230.221","94.184.4.38","152.237.230.159","82.152.132.159","152.237.230.77"}
+    forbidden={meta("primary")["foreign_ip"],meta("standby")["foreign_ip"],meta("standby").get("old_mieru_ip"),"185.215.230.221","94.184.4.38","152.237.230.159","82.152.132.159","152.237.230.77"}
     need(target not in forbidden,"New VPS must differ from current and previous endpoints")
     states=lane_states("bh2");candidate_dependencies()
     need(all(a=="inactive" and e=="disabled" for a,e in states.values()),"BH2 must be inactive and disabled; use standby-off first")
     check_no_socks("standby")
     print("Fresh AMD64 VPS only. Verify SSH host key independently. Existing BH2 port 18445 must already allow the candidate at both host and provider firewall. No firewall changes are automated.")
+    rules=run("iptables-save","-t","filter")
+    need("DUAL_BH2_GUARD" not in rules,"BH2 source guard requires a separate reviewed update; replacement refused")
     confirm("REPLACE "+target)
     folder=backup_dir("stage-replace")
     new=prepare_files(folder,target)
@@ -365,6 +368,7 @@ def status():
     _,_,_,current=configs()
     print("SOLO_PRIMARY",meta("primary")["foreign_ip"])
     print("SOLO_STANDBY",meta("standby")["foreign_ip"])
+    print("STANDBY_SERVICE", "ACTIVE" if all(sysprop(u,"ActiveState")=="active" for u in units("bh2")) else "OFF")
     print("SOLO_ACTIVE",current)
     print("IRAN_NODE maya3 IRAN_IP 185.215.230.221")
     print("XRAY_ACTIVE_SOCKS_PORT",PORTS[current])
