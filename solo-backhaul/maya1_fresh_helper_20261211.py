@@ -14,20 +14,44 @@ def meta(role):
     d=json.loads(Path("/etc/dual-ha/maya1-next/bh1/state.json").read_text())
     need(d["iran_ip"]=="5.10.248.238" and d["foreign_ip"]==IP and d["staging_socks"]==21101,"Unexpected lane identity")
     return d
+def route_info(cfg,tags):
+    outs=[]
+    for o in cfg.get("outbounds",[]):
+        servers=o.get("settings",{}).get("servers",[])
+        if o.get("protocol")=="socks" and len(servers)==1:
+            a=servers[0]
+            if a.get("address")=="127.0.0.1" and str(a.get("port"))=="21101" and not a.get("users"):
+                outs.append(o)
+    need(len(outs)==1,"Expected primary SOCKS outbound absent")
+    tag=outs[0]["tag"]
+    protected={o["tag"] for o in cfg["outbounds"] if o.get("protocol")=="blackhole"}|{"api"}
+    for r in cfg.get("routing",{}).get("rules",[]):
+        if r.get("outboundTag") in protected:continue
+        if r.get("inboundTag") and not tags.intersection(r["inboundTag"]):continue
+        need(r.get("outboundTag")==tag and set(r.get("inboundTag",[]))==tags
+             and str(r.get("network","")).lower()=="tcp"
+             and not (set(r)-{"type","network","inboundTag","outboundTag","ruleTag"}),
+             "Unexpected preceding or conditional VPN rule")
+        return tag
+    raise RuntimeError("VPN routing rule missing")
 def configs():
     meta("primary")
     with sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro",uri=True) as db:
         rows=db.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchall()
+        tags_db={str(tag) for tag, in db.execute("SELECT tag FROM inbounds WHERE enable=1 AND port=443")}
     need(len(rows)==1,"Template unavailable")
-    raw=rows[0][0];t=json.loads(raw);l=json.loads(Path("/usr/local/x-ui/bin/config.json").read_text())
-    for k in ("outbounds","routing"):need(t.get(k)==l.get(k),"Live/template mismatch")
+    raw=rows[0][0];t=json.loads(raw)
+    for _ in range(5):
+        if isinstance(t,dict) and "xraySetting" in t:
+            t=t["xraySetting"]
+            if isinstance(t,str):t=json.loads(t)
+        else:break
+    l=json.loads(Path("/usr/local/x-ui/bin/config.json").read_text())
     tags={i["tag"] for i in l.get("inbounds",[]) if str(i.get("port"))=="443" and i.get("protocol") in ("vless","vmess","trojan","shadowsocks")}
-    need(len(tags)==1,"VPN inbound not configured")
-    outs=[o for o in l["outbounds"] if o.get("protocol")=="socks" and o.get("settings",{}).get("servers")==[{"address":"127.0.0.1","port":21101}]]
-    need(len(outs)==1,"Expected primary SOCKS outbound absent")
-    tag=outs[0]["tag"]
-    need(any(r.get("outboundTag")==tag and set(r.get("inboundTag",[]))==tags and r.get("network")=="tcp" for r in l["routing"]["rules"]),"VPN routing rule missing")
+    need(len(tags)==1 and tags==tags_db,"VPN inbound mismatch")
+    need(route_info(t,tags)==route_info(l,tags),"Live/template route mismatch")
     return raw,t,l,"primary"
+
 def status():
     configs()
     print("IRAN_NODE maya1 IRAN_IP 5.10.248.238")
@@ -37,6 +61,8 @@ def status():
     print("FOREIGN_CONFIGURED_IP "+IP)
     print("SOLO_PRIMARY "+IP)
     print("SOLO_STANDBY UNCONFIGURED")
+    print("LOAD_BALANCER NOT_CONFIGURED")
+    print("HEALTH_CONTROLLER NOT_CONFIGURED")
     print("SOLO_ACTIVE primary")
     print("REPLACEMENT_SLOT NOT_CONFIGURED")
     for u in UNITS+["x-ui.service"]:
